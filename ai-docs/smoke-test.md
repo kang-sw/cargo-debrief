@@ -7,7 +7,7 @@ implementation change that affects indexing, search, or overview.
 
 - Working `cargo build`
 - A git repository with `.rs` source files (this repo works)
-- Embedding model downloaded (~130MB, cached after first run)
+- Embedding model downloaded (`Qwen/Qwen3-Embedding-0.6B`, ~0.6B; cached in the HuggingFace cache after first run)
 
 ## Test Cases
 
@@ -19,7 +19,7 @@ cargo run -- search "chunking"
 
 **Expect:**
 - Results from `src/chunk.rs` and `src/chunker/` in the top 5
-- Scores roughly in the 0.6–0.8 range
+- Scores varied (no saturation: not all `1.0000`)
 - Auto-indexing triggers silently on first run (or if index is stale)
 
 ### 2. Symbol name boost — `search "DebriefService"`
@@ -31,7 +31,7 @@ cargo run -- search "DebriefService"
 **Expect:**
 - `DebriefService` trait definition is **#1** with a score noticeably
   higher than #2 (boost of +0.3 for exact symbol match)
-- Score gap between #1 and #2 should be ≥0.2
+- Score gap between #1 and #2 should be noticeable
 
 ### 3. File overview — `overview src/chunk.rs`
 

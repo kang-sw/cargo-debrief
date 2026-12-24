@@ -179,12 +179,7 @@ async fn build_embedder(project_root: &Path) -> Result<(Embedder, String)> {
     ModelRegistry::lookup(&model_name)
         .with_context(|| format!("unknown embedding model in config: {model_name:?}"))?;
 
-    let cache_dir = dirs::data_dir()
-        .context("cannot determine user data directory (no home directory?)")?
-        .join("debrief")
-        .join("models");
-
-    let embedder = Embedder::load(&model_name, &cache_dir).await?;
+    let embedder = Embedder::load(&model_name).await?;
     Ok((embedder, model_name))
 }
 
@@ -1640,5 +1635,28 @@ impl DebriefService for Service {
         self.in_process
             .rebuild_source(project_root, source_root)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[tokio::test]
+    async fn set_embedding_model_rejects_unknown_model_before_any_io() {
+        let error = InProcessService::default()
+            .set_embedding_model(Path::new("/nonexistent"), "bogus-model", false)
+            .await
+            .expect_err("unknown model must fail");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("unknown embedding model"),
+            "error should name the failure: {message}"
+        );
+        assert!(
+            message.contains(ModelRegistry::DEFAULT_MODEL),
+            "error should name the known model: {message}"
+        );
     }
 }

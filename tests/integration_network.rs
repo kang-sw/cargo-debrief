@@ -8,29 +8,6 @@ use cargo_debrief::{
 };
 
 // ---------------------------------------------------------------------------
-// Skip helper
-// ---------------------------------------------------------------------------
-
-/// Returns true if network tests should be skipped.
-/// Call at the top of each network test and return early if true:
-///   `if skip_if_no_network() { return; }`
-fn skip_if_no_network() -> bool {
-    if std::env::var("CARGO_DEBRIEF_SKIP_NETWORK").is_ok() {
-        eprintln!("Skipping network test (CARGO_DEBRIEF_SKIP_NETWORK set)");
-        true
-    } else {
-        false
-    }
-}
-
-fn model_cache_dir() -> PathBuf {
-    dirs::data_dir()
-        .expect("no data dir")
-        .join("debrief")
-        .join("models")
-}
-
-// ---------------------------------------------------------------------------
 // Test source: a self-contained struct used in test 1
 // ---------------------------------------------------------------------------
 
@@ -71,11 +48,8 @@ impl ConnectionPool {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[ignore]
 async fn real_embedder_search_end_to_end() {
-    if skip_if_no_network() {
-        return;
-    }
-
     let chunker = RustChunker;
     let mut chunks = chunker
         .chunk(Path::new("src/pool.rs"), CONNECTION_POOL_SOURCE)
@@ -83,8 +57,7 @@ async fn real_embedder_search_end_to_end() {
 
     assert!(!chunks.is_empty(), "should produce at least one chunk");
 
-    let cache_dir = model_cache_dir();
-    let embedder = Embedder::load(ModelRegistry::DEFAULT_MODEL, &cache_dir)
+    let embedder = Embedder::load(ModelRegistry::DEFAULT_MODEL)
         .await
         .expect("Embedder::load should succeed");
 
@@ -103,8 +76,8 @@ async fn real_embedder_search_end_to_end() {
     for (i, emb) in embeddings.iter().enumerate() {
         assert_eq!(
             emb.len(),
-            768,
-            "embedding[{i}] must have dimension 768, got {}",
+            1024,
+            "embedding[{i}] must have dimension 1024, got {}",
             emb.len()
         );
         let norm: f32 = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -152,11 +125,8 @@ async fn real_embedder_search_end_to_end() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[ignore]
 async fn real_chunker_embedder_compatibility() {
-    if skip_if_no_network() {
-        return;
-    }
-
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let changes =
         changed_files(repo_root, None).expect("changed_files should succeed on a git repo");
@@ -194,8 +164,7 @@ async fn real_chunker_embedder_compatibility() {
         "should have at least one chunk across all files"
     );
 
-    let cache_dir = model_cache_dir();
-    let embedder = Embedder::load(ModelRegistry::DEFAULT_MODEL, &cache_dir)
+    let embedder = Embedder::load(ModelRegistry::DEFAULT_MODEL)
         .await
         .expect("Embedder::load should succeed");
 
@@ -220,8 +189,8 @@ async fn real_chunker_embedder_compatibility() {
     for (i, emb) in all_embeddings.iter().enumerate() {
         assert_eq!(
             emb.len(),
-            768,
-            "embedding[{i}] must have dim 768, got {}",
+            1024,
+            "embedding[{i}] must have dim 1024, got {}",
             emb.len()
         );
         let norm: f32 = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -237,17 +206,13 @@ async fn real_chunker_embedder_compatibility() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[ignore]
 async fn semantic_search_quality_smoke_test() {
-    if skip_if_no_network() {
-        return;
-    }
-
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let changes = changed_files(repo_root, None).expect("changed_files should succeed");
 
     let chunker = RustChunker;
-    let cache_dir = model_cache_dir();
-    let embedder = Embedder::load(ModelRegistry::DEFAULT_MODEL, &cache_dir)
+    let embedder = Embedder::load(ModelRegistry::DEFAULT_MODEL)
         .await
         .expect("Embedder::load should succeed");
 
@@ -311,6 +276,27 @@ async fn semantic_search_quality_smoke_test() {
                 .map(|r| r.file_path.as_str())
                 .collect::<Vec<_>>()
         );
+        // Saturation regression guard (bug 260412): NaN/identical
+        // embeddings mapped to distance 0, so every score was exactly
+        // 1.0000 with arbitrary ranking. Scores must be finite, varied,
+        // and not uniformly 1.0.
+        assert!(
+            results.iter().all(|r| r.score.is_finite()),
+            "scores must be finite; got: {:?}",
+            results.iter().map(|r| r.score).collect::<Vec<_>>()
+        );
+        assert!(
+            results.iter().any(|r| r.score != 1.0),
+            "not all scores may be exactly 1.0 (saturation); got: {:?}",
+            results.iter().map(|r| r.score).collect::<Vec<_>>()
+        );
+        assert!(
+            results
+                .windows(2)
+                .any(|pair| pair[0].score != pair[1].score),
+            "scores must be varied, not all equal; got: {:?}",
+            results.iter().map(|r| r.score).collect::<Vec<_>>()
+        );
     }
 
     // --- Query 2: chunker/rust.rs should appear in top-5 for tree-sitter query ---
@@ -349,22 +335,26 @@ async fn semantic_search_quality_smoke_test() {
 }
 
 // ---------------------------------------------------------------------------
-// Burn NomicBERT integration gate
+// fastembed Qwen3 integration gate
 // ---------------------------------------------------------------------------
 
-/// Verifies that the burn NomicBERT path produces correct 768-dim L2-normalized embeddings.
-/// Requires a network download of nomic-embed-text-v1.5 (~130MB, cached after first run).
+/// Verifies that the fastembed Qwen3 path produces correct 1024-dim
+/// L2-normalized embeddings. Requires a network download of
+/// Qwen/Qwen3-Embedding-0.6B (~600MB, cached after first run).
 #[tokio::test]
 #[ignore]
-async fn burn_nomic_bert_produces_normalized_768d_vectors() {
-    if skip_if_no_network() {
-        return;
-    }
-
-    let cache_dir = model_cache_dir();
-    let embedder = Embedder::load("nomic-embed-text-v1.5", &cache_dir)
+async fn fastembed_qwen3_produces_normalized_1024d_vectors() {
+    let embedder = Embedder::load(ModelRegistry::DEFAULT_MODEL)
         .await
-        .expect("failed to load burn embedder");
+        .expect("failed to load fastembed embedder");
+
+    // Empty input short-circuits before the model call.
+    assert!(
+        embedder
+            .embed_batch(&[])
+            .is_ok_and(|vectors| vectors.is_empty()),
+        "empty input must return Ok(vec![])"
+    );
 
     let texts = [
         "fn main() { println!(\"hello world\"); }",
@@ -377,8 +367,8 @@ async fn burn_nomic_bert_produces_normalized_768d_vectors() {
     for (i, emb) in embeddings.iter().enumerate() {
         assert_eq!(
             emb.len(),
-            768,
-            "embedding {} should have 768 dims, got {}",
+            1024,
+            "embedding {} should have 1024 dims, got {}",
             i,
             emb.len()
         );
@@ -400,4 +390,25 @@ async fn burn_nomic_bert_produces_normalized_768d_vectors() {
         dot < 0.99,
         "embeddings for different texts should not be near-identical (cosine={dot:.4})"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Truncation: over-long input does not panic, still 1024-dim
+// ---------------------------------------------------------------------------
+
+/// Verifies that input beyond `max_length` (1024 tokens) is truncated
+/// by fastembed instead of erroring. Requires a network download of
+/// Qwen/Qwen3-Embedding-0.6B (~600MB, cached after first run).
+#[tokio::test]
+#[ignore]
+async fn embed_batch_truncates_long_input() {
+    let embedder = Embedder::load(ModelRegistry::DEFAULT_MODEL)
+        .await
+        .expect("failed to load embedder");
+
+    // 1200 tokens worth of text (beyond max_length=1024), should not panic
+    let long_text = "token ".repeat(1200);
+    let result = embedder.embed(&long_text);
+    assert!(result.is_ok(), "long input should not panic: {:?}", result);
+    assert_eq!(result.unwrap().len(), 1024);
 }

@@ -1,45 +1,14 @@
-use std::path::{Path, PathBuf};
-
 use anyhow::{Context, Result, bail};
-use indicatif::{ProgressBar, ProgressStyle};
-// Tokenizer import is shared by both backends (both structs carry a Tokenizer field).
-// The no-feature build is caught by compile_error in lib.rs before this is relevant.
-#[cfg(any(feature = "wgpu", feature = "ort-cpu"))]
-use tokenizers::Tokenizer;
-
-// Tokenizer configuration types used by both wgpu and ort-cpu inference paths.
-#[cfg(any(feature = "wgpu", feature = "ort-cpu"))]
-use tokenizers::{PaddingParams, PaddingStrategy, TruncationParams, TruncationStrategy};
-
-#[cfg(any(feature = "wgpu", feature = "ort-cpu"))]
-use std::sync::Mutex;
-
-#[cfg(feature = "ort-cpu")]
-use ort::{
-    ep,
-    session::{Session, builder::GraphOptimizationLevel},
-    value::Tensor,
-};
-
-#[cfg(feature = "wgpu")]
-use burn::prelude::Module;
-
-#[cfg(feature = "wgpu")]
-use crate::nomic_bert_burn::{
-    BurnNomicBertModel, NomicBertConfig, burn_l2_normalize, burn_mean_pooling,
-    load_nomic_bert_burn, token_ids_to_burn_tensor,
-};
-
-// Feature-gated concrete backend type for the burn path.
-#[cfg(feature = "wgpu")]
-type ActiveBackend = burn::backend::Wgpu;
+use candle_core::{DType, Device};
+use fastembed::Qwen3TextEmbedding;
+use tracing::warn;
 
 /// Known model identifiers and their HuggingFace repository locations.
 pub struct ModelRegistry;
 
 impl ModelRegistry {
     /// Name of the default model used when config has no `embedding_model`.
-    pub const DEFAULT_MODEL: &'static str = "nomic-embed-text-v1.5";
+    pub const DEFAULT_MODEL: &'static str = "qwen3-embedding-0.6b";
 
     /// Resolve a user-supplied model name to a `ModelSpec`.
     /// Returns `None` for unknown names.
@@ -48,19 +17,15 @@ impl ModelRegistry {
     }
 }
 
-/// Download coordinates for a model.
+/// Known model identity and embedding parameters. fastembed owns the
+/// actual download and caching; this only records the repo and
+/// embedding parameters.
 #[derive(Debug, Clone, Copy)]
 pub struct ModelSpec {
-    /// Short user-facing name (e.g. "nomic-embed-text-v1.5").
+    /// Short user-facing name (e.g. "qwen3-embedding-0.6b").
     pub name: &'static str,
-    /// HuggingFace repo ID (e.g. "nomic-ai/nomic-embed-text-v1.5").
+    /// HuggingFace repo ID (e.g. "Qwen/Qwen3-Embedding-0.6B").
     pub hf_repo: &'static str,
-    /// Path within the repo to the safetensors weights file.
-    pub weights_path: &'static str,
-    /// Path within the repo to the model config.json file.
-    pub config_path: &'static str,
-    /// Path within the repo to the tokenizer file.
-    pub tokenizer_path: &'static str,
     /// Sequence length cap for tokenization.
     pub max_length: usize,
     /// Output embedding dimension.
@@ -68,135 +33,73 @@ pub struct ModelSpec {
 }
 
 static KNOWN_MODELS: &[ModelSpec] = &[ModelSpec {
-    name: "nomic-embed-text-v1.5",
-    hf_repo: "nomic-ai/nomic-embed-text-v1.5",
-    weights_path: "model.safetensors",
-    config_path: "config.json",
-    tokenizer_path: "tokenizer.json",
-    max_length: 512,
-    embedding_dim: 768,
+    name: "qwen3-embedding-0.6b",
+    hf_repo: "Qwen/Qwen3-Embedding-0.6B",
+    max_length: 1024,
+    embedding_dim: 1024,
 }];
 
 /// Loaded embedder ready for inference.
-#[cfg(feature = "wgpu")]
 pub struct Embedder {
-    model: Mutex<BurnNomicBertModel<ActiveBackend>>,
-    tokenizer: Tokenizer,
-    max_length: usize,
+    model: Qwen3TextEmbedding,
+    embedding_dim: usize,
 }
 
-/// Embedder backed by ONNX Runtime (CPU execution provider).
-#[cfg(feature = "ort-cpu")]
-pub struct Embedder {
-    session: Mutex<Session>,
-    tokenizer: Tokenizer,
-    max_length: usize,
-}
-
-#[cfg(feature = "wgpu")]
 impl Embedder {
-    /// Load or download the named model into `cache_dir`.
-    /// Displays a progress bar if a download is needed.
-    pub async fn load(model_name: &str, cache_dir: &Path) -> Result<Self> {
+    /// Load or download the named model. Resolution of the cache location
+    /// follows `configure_cache_dir`: an explicit `HF_HOME` or
+    /// `FASTEMBED_CACHE_DIR` is respected as-is; otherwise the default
+    /// HuggingFace cache (`~/.cache/huggingface/hub`) is used so weights
+    /// are shared CWD-independently between the CLI and the daemon.
+    pub async fn load(model_name: &str) -> Result<Self> {
         let spec = ModelRegistry::lookup(model_name)
             .with_context(|| format!("unknown model: {model_name}"))?;
 
-        let (weights_file, config_file, tokenizer_file) =
-            ensure_model_files(&spec, cache_dir).await?;
+        configure_cache_dir();
 
-        let config_str = std::fs::read_to_string(&config_file)
-            .with_context(|| format!("failed to read config {}", config_file.display()))?;
-
-        let burn_device = get_burn_device();
-        let config: NomicBertConfig =
-            serde_json::from_str(&config_str).context("failed to parse NomicBert config")?;
-        let model = load_nomic_bert_burn(&weights_file, &config, &burn_device)
-            .context("failed to load burn NomicBertModel")?;
-
-        let mut tokenizer = Tokenizer::from_file(&tokenizer_file)
-            .map_err(|e| anyhow::anyhow!("failed to load tokenizer: {e}"))?;
-
-        tokenizer
-            .with_truncation(Some(TruncationParams {
-                max_length: spec.max_length,
-                strategy: TruncationStrategy::LongestFirst,
-                ..Default::default()
-            }))
-            .map_err(|e| anyhow::anyhow!("failed to configure truncation: {e}"))?;
-
-        tokenizer.with_padding(Some(PaddingParams {
-            strategy: PaddingStrategy::BatchLongest,
-            ..Default::default()
-        }));
+        // Cold load downloads ~600MB and takes about a minute; keep it
+        // off the async executor.
+        let model = tokio::task::spawn_blocking(move || {
+            let device = match Device::new_metal(0) {
+                Ok(device) => device,
+                Err(error) => {
+                    warn!(
+                        error = %error,
+                        "Metal device unavailable; falling back to CPU \
+                         (CPU F32 is ~23x slower than Metal at 512 tokens)"
+                    );
+                    Device::Cpu
+                }
+            };
+            Qwen3TextEmbedding::from_hf(spec.hf_repo, &device, DType::F32, spec.max_length)
+        })
+        .await
+        .context("embedder load task failed to complete")?
+        .map_err(|error| anyhow::anyhow!("failed to load model {model_name}: {error}"))?;
 
         Ok(Self {
-            model: Mutex::new(model),
-            tokenizer,
-            max_length: spec.max_length,
+            model,
+            embedding_dim: spec.embedding_dim,
         })
     }
 
     /// Embed a batch of texts. Returns one `Vec<f32>` per input text.
-    /// Texts exceeding `max_length` tokens are truncated.
-    /// Empty input returns `Ok(vec![])`; output vectors are already
-    /// L2-normalized — callers must not re-normalize.
+    /// Empty input returns `Ok(vec![])`. Texts exceeding the model's
+    /// `max_length` tokens are truncated by fastembed. Every returned
+    /// vector is validated (count, dim, finiteness, unit norm) before
+    /// it reaches the index — a silent NaN here previously saturated
+    /// all search scores to 1.0.
     pub fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(vec![]);
         }
 
-        let encodings = self
-            .tokenizer
-            .encode_batch(texts.to_vec(), true)
-            .map_err(|e| anyhow::anyhow!("tokenization failed: {e}"))?;
+        let embeddings = self
+            .model
+            .embed(texts)
+            .map_err(|error| anyhow::anyhow!("embedding failed: {error}"))?;
 
-        let batch_size = encodings.len();
-        let seq_len = encodings
-            .iter()
-            .map(|e| e.get_ids().len())
-            .max()
-            .unwrap_or(0)
-            .min(self.max_length);
-
-        let mut ids_data = vec![0u32; batch_size * seq_len];
-        let mut mask_data = vec![0u32; batch_size * seq_len];
-
-        for (b, enc) in encodings.iter().enumerate() {
-            let ids = enc.get_ids();
-            let mask = enc.get_attention_mask();
-            let len = ids.len().min(seq_len);
-            for s in 0..len {
-                ids_data[b * seq_len + s] = ids[s];
-                mask_data[b * seq_len + s] = mask[s];
-            }
-        }
-
-        let model = self.model.lock().unwrap();
-        let burn_device = model
-            .devices()
-            .into_iter()
-            .next()
-            .expect("loaded burn model must have a device");
-        let input_ids_burn =
-            token_ids_to_burn_tensor::<ActiveBackend>(&ids_data, batch_size, seq_len, &burn_device);
-        let attention_mask_burn = token_ids_to_burn_tensor::<ActiveBackend>(
-            &mask_data,
-            batch_size,
-            seq_len,
-            &burn_device,
-        );
-        let hidden = model.forward(input_ids_burn, attention_mask_burn.clone());
-        let pooled = burn_mean_pooling(hidden, attention_mask_burn);
-        let normalized = burn_l2_normalize(pooled);
-        let tensor_data = normalized.into_data();
-        let flat = tensor_data
-            .as_slice::<f32>()
-            .map_err(|e| anyhow::anyhow!("failed to read burn tensor: {e:?}"))?;
-        let embedding_dim = flat.len() / batch_size;
-        let embeddings: Vec<Vec<f32>> = flat
-            .chunks_exact(embedding_dim)
-            .map(|c| c.to_vec())
-            .collect();
+        validate_embeddings(&embeddings, texts.len(), self.embedding_dim)?;
 
         Ok(embeddings)
     }
@@ -210,276 +113,84 @@ impl Embedder {
     }
 }
 
-/// ort-cpu inference implementation.
-#[cfg(feature = "ort-cpu")]
-impl Embedder {
-    pub async fn load(model_name: &str, cache_dir: &Path) -> Result<Self> {
-        let spec = ModelRegistry::lookup(model_name)
-            .with_context(|| format!("unknown model: {model_name}"))?;
-
-        let (onnx_file, _config_file, tokenizer_file) =
-            ensure_model_files(&spec, cache_dir).await?;
-
-        let cpu_ep = ep::CPU::default().build();
-        // `ort = "=2.0.0-rc.12"` `Error<SessionBuilder>` is not `Send + Sync`,
-        // so `map_err(|e| anyhow!(...))` is required here instead of `.context(...)`.
-        let session = Session::builder()
-            .map_err(|e| anyhow::anyhow!("failed to create session builder: {e}"))?
-            .with_execution_providers([cpu_ep])
-            .map_err(|e| anyhow::anyhow!("failed to register CPU EP: {e}"))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| anyhow::anyhow!("failed to set optimization level: {e}"))?
-            .commit_from_file(&onnx_file)
-            .with_context(|| format!("failed to load ONNX model from {}", onnx_file.display()))?;
-
-        let mut tokenizer = Tokenizer::from_file(&tokenizer_file)
-            .map_err(|e| anyhow::anyhow!("failed to load tokenizer: {e}"))?;
-
-        tokenizer
-            .with_truncation(Some(TruncationParams {
-                max_length: spec.max_length,
-                strategy: TruncationStrategy::LongestFirst,
-                ..Default::default()
-            }))
-            .map_err(|e| anyhow::anyhow!("failed to configure truncation: {e}"))?;
-
-        tokenizer.with_padding(Some(PaddingParams {
-            strategy: PaddingStrategy::BatchLongest,
-            ..Default::default()
-        }));
-
-        Ok(Self {
-            session: Mutex::new(session),
-            tokenizer,
-            max_length: spec.max_length,
-        })
+/// Validate raw embedding output before it reaches the index: one
+/// vector per input text, each of the expected dim, finite, and unit
+/// norm (tolerance 1e-3). Pure so the rejection paths are unit-testable
+/// without loading the model.
+fn validate_embeddings(
+    embeddings: &[Vec<f32>],
+    expected_count: usize,
+    expected_dim: usize,
+) -> Result<()> {
+    if embeddings.len() != expected_count {
+        bail!(
+            "embed_batch returned {} vectors for {} input texts",
+            embeddings.len(),
+            expected_count
+        );
     }
-
-    /// Embed a batch of texts. Returns one `Vec<f32>` per input text.
-    /// Texts exceeding `max_length` tokens are truncated.
-    /// Empty input returns `Ok(vec![])`; output vectors are already
-    /// L2-normalized — callers must not re-normalize.
-    pub fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(vec![]);
+    for (index, embedding) in embeddings.iter().enumerate() {
+        if embedding.len() != expected_dim {
+            bail!(
+                "embedding {index} has dim {}, expected {}",
+                embedding.len(),
+                expected_dim
+            );
         }
-
-        let encodings = self
-            .tokenizer
-            .encode_batch(texts.to_vec(), true)
-            .map_err(|e| anyhow::anyhow!("tokenization failed: {e}"))?;
-
-        let batch_size = encodings.len();
-        let seq_len = encodings
+        if !embedding.iter().all(|value| value.is_finite()) {
+            bail!("embedding {index} contains a non-finite value");
+        }
+        let norm: f32 = embedding
             .iter()
-            .map(|e| e.get_ids().len())
-            .max()
-            .unwrap_or(0)
-            .min(self.max_length);
-
-        let mut input_ids_data = vec![0i64; batch_size * seq_len];
-        let mut attention_mask_data = vec![0i64; batch_size * seq_len];
-
-        for (b, enc) in encodings.iter().enumerate() {
-            let ids = enc.get_ids();
-            let mask = enc.get_attention_mask();
-            let len = ids.len().min(seq_len);
-            for s in 0..len {
-                input_ids_data[b * seq_len + s] = ids[s] as i64;
-                attention_mask_data[b * seq_len + s] = mask[s] as i64;
-            }
+            .map(|value| value * value)
+            .sum::<f32>()
+            .sqrt();
+        if (norm - 1.0).abs() > 1e-3 {
+            bail!("embedding {index} has norm {norm}, expected unit norm");
         }
-
-        let shape = [batch_size, seq_len];
-        let input_ids_tensor = Tensor::<i64>::from_array((shape, input_ids_data))
-            .context("failed to create input_ids tensor")?;
-        let attention_mask_tensor = Tensor::<i64>::from_array((shape, attention_mask_data.clone()))
-            .context("failed to create attention_mask tensor")?;
-        // token_type_ids: all zeros — BERT single-segment convention.
-        let token_type_ids_tensor =
-            Tensor::<i64>::from_array((shape, vec![0i64; batch_size * seq_len]))
-                .context("failed to create token_type_ids tensor")?;
-
-        let mut session = self.session.lock().unwrap();
-        let outputs = session
-            .run(ort::inputs![
-                "input_ids" => input_ids_tensor,
-                "attention_mask" => attention_mask_tensor,
-                "token_type_ids" => token_type_ids_tensor,
-            ])
-            .context("ONNX session run failed")?;
-
-        let output_val = &outputs["last_hidden_state"];
-        let (out_shape, data) = output_val
-            .try_extract_tensor::<f32>()
-            .context("failed to extract last_hidden_state tensor")?;
-
-        // Shape: [batch_size, seq_len, embedding_dim]
-        let embedding_dim = out_shape[2] as usize;
-        debug_assert_eq!(out_shape[0] as usize, batch_size);
-        debug_assert_eq!(out_shape[1] as usize, seq_len);
-
-        let mut result = Vec::with_capacity(batch_size);
-        for b in 0..batch_size {
-            let mut sum = vec![0.0f32; embedding_dim];
-            let mut weight_sum = 0.0f32;
-
-            for s in 0..seq_len {
-                if attention_mask_data[b * seq_len + s] == 0 {
-                    continue;
-                }
-                weight_sum += 1.0;
-                let offset = b * seq_len * embedding_dim + s * embedding_dim;
-                for h in 0..embedding_dim {
-                    sum[h] += data[offset + h];
-                }
-            }
-
-            let weight_sum = if weight_sum == 0.0 { 1e-9 } else { weight_sum };
-            for h in 0..embedding_dim {
-                sum[h] /= weight_sum;
-            }
-
-            // L2 normalize
-            let norm = sum.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
-            for h in 0..embedding_dim {
-                sum[h] /= norm;
-            }
-
-            result.push(sum);
-        }
-
-        Ok(result)
     }
-
-    pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
-        let mut batch = self.embed_batch(&[text])?;
-        batch
-            .pop()
-            .context("embed_batch returned empty result for single text")
-    }
-}
-
-/// Return the burn device to use for the burn inference path.
-/// With the `wgpu` feature enabled, returns the default WGPU device (Metal / Vulkan / DX12).
-#[cfg(feature = "wgpu")]
-fn get_burn_device() -> <ActiveBackend as burn::tensor::backend::Backend>::Device {
-    Default::default()
-}
-
-/// Download model files if missing, returning `(weights_path, config_path, tokenizer_path)`.
-/// Files are placed under `cache_dir/<model-name>/<backend>/` where backend is `"burn"` for wgpu
-/// and `"ort"` for ort-cpu. The weights file is `model.safetensors` (wgpu) or `model.onnx` (ort-cpu).
-/// Partial downloads are written to `*.tmp` and renamed atomically on completion.
-/// Legacy flat-layout files directly in the model cache root are ignored
-/// (only `<cache>/<model>/<backend>/` is consulted), and concurrent
-/// downloaders colliding on the same `.tmp` path have the losing copy
-/// discarded by the atomic rename in `download_file`.
-async fn ensure_model_files(
-    spec: &ModelSpec,
-    cache_dir: &Path,
-) -> Result<(PathBuf, PathBuf, PathBuf)> {
-    #[cfg(feature = "wgpu")]
-    let (backend_subdir, weights_filename, weights_url_path) =
-        ("burn", "model.safetensors", spec.weights_path);
-
-    #[cfg(feature = "ort-cpu")]
-    let (backend_subdir, weights_filename, weights_url_path) =
-        ("ort", "model.onnx", "onnx/model.onnx");
-
-    let model_dir = cache_dir.join(spec.name).join(backend_subdir);
-    std::fs::create_dir_all(&model_dir)
-        .with_context(|| format!("failed to create model cache dir {}", model_dir.display()))?;
-
-    let weights_dest = model_dir.join(weights_filename);
-    let config_dest = model_dir.join("config.json");
-    let tokenizer_dest = model_dir.join("tokenizer.json");
-
-    let base_url = format!("https://huggingface.co/{}/resolve/main", spec.hf_repo);
-
-    if !weights_dest.exists() {
-        let url = format!("{base_url}/{weights_url_path}");
-        download_file(&url, &weights_dest)
-            .await
-            .with_context(|| format!("failed to download weights from {url}"))?;
-    }
-
-    if !config_dest.exists() {
-        let url = format!("{base_url}/{}", spec.config_path);
-        download_file(&url, &config_dest)
-            .await
-            .with_context(|| format!("failed to download config from {url}"))?;
-    }
-
-    if !tokenizer_dest.exists() {
-        let url = format!("{base_url}/{}", spec.tokenizer_path);
-        download_file(&url, &tokenizer_dest)
-            .await
-            .with_context(|| format!("failed to download tokenizer from {url}"))?;
-    }
-
-    Ok((weights_dest, config_dest, tokenizer_dest))
-}
-
-/// Download a URL to `dest`, writing to `dest.tmp` first then renaming atomically.
-/// Streams the response body in chunks so large model files are never fully buffered.
-/// Concurrent downloads share the same `dest.tmp` path; if `dest` already
-/// exists by rename time, the `.tmp` copy is discarded (see below).
-async fn download_file(url: &str, dest: &Path) -> Result<()> {
-    use futures_util::StreamExt;
-    use tokio::io::AsyncWriteExt;
-
-    let tmp = dest.with_extension("tmp");
-
-    let response = reqwest::get(url)
-        .await
-        .with_context(|| format!("GET {url} failed"))?;
-
-    if !response.status().is_success() {
-        bail!("HTTP {} downloading {url}", response.status());
-    }
-
-    let total = response.content_length().unwrap_or(0);
-    let pb = ProgressBar::new(total);
-    pb.set_style(
-        ProgressStyle::with_template("{msg} [{bar:40}] {bytes}/{total_bytes} ({eta})")
-            .unwrap()
-            .progress_chars("=>-"),
-    );
-    pb.set_message(format!(
-        "Downloading {}",
-        dest.file_name().unwrap_or_default().to_string_lossy()
-    ));
-
-    let mut file = tokio::fs::File::create(&tmp)
-        .await
-        .with_context(|| format!("failed to create {}", tmp.display()))?;
-
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("stream error during download")?;
-        pb.inc(chunk.len() as u64);
-        file.write_all(&chunk)
-            .await
-            .context("write error during download")?;
-    }
-
-    file.flush().await.context("flush failed")?;
-    drop(file);
-    pb.finish_with_message("done");
-
-    // A concurrent download may have already placed `dest` while we were streaming.
-    // If so, discard our tmp copy and consider the download complete.
-    if dest.exists() {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Ok(());
-    }
-
-    tokio::fs::rename(&tmp, dest)
-        .await
-        .with_context(|| format!("failed to rename {} to {}", tmp.display(), dest.display()))?;
-
     Ok(())
+}
+
+/// Point fastembed at the conventional HuggingFace cache when the user
+/// has not configured one. fastembed's `pull_from_hf` prefers `HF_HOME`
+/// (used as the cache root directly), then `FASTEMBED_CACHE_DIR`, then
+/// a relative `.fastembed_cache` in the CWD; the last option would
+/// split weights between the CLI's and the daemon's working
+/// directories, so materialize the default cache dir here instead.
+static CACHE_DIR_CONFIGURED: std::sync::Once = std::sync::Once::new();
+
+fn configure_cache_dir() {
+    CACHE_DIR_CONFIGURED.call_once(|| {
+        if explicit_cache_env_is_set(
+            std::env::var_os("HF_HOME").as_deref(),
+            std::env::var_os("FASTEMBED_CACHE_DIR").as_deref(),
+        ) {
+            return;
+        }
+        if let Some(home_dir) = dirs::home_dir() {
+            let default_cache = home_dir.join(".cache").join("huggingface").join("hub");
+            // SAFETY: this mutation runs at most once (guarded by
+            // `CACHE_DIR_CONFIGURED`), before any `from_hf` via this
+            // function, and no crate code reads these env vars.
+            unsafe {
+                std::env::set_var("FASTEMBED_CACHE_DIR", default_cache);
+            }
+        }
+    });
+}
+
+/// Whether either cache env var is set to a non-empty value. Empty
+/// strings fall through to the next precedence level instead of
+/// being passed to fastembed as an empty path.
+fn explicit_cache_env_is_set(
+    hf_home: Option<&std::ffi::OsStr>,
+    fastembed_cache_dir: Option<&std::ffi::OsStr>,
+) -> bool {
+    [hf_home, fastembed_cache_dir]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.is_empty())
 }
 
 #[cfg(test)]
@@ -488,69 +199,72 @@ mod tests {
 
     #[test]
     fn model_registry_lookup_known() {
-        let spec = ModelRegistry::lookup("nomic-embed-text-v1.5");
-        assert!(
-            spec.is_some(),
-            "nomic-embed-text-v1.5 should be in registry"
-        );
+        let spec = ModelRegistry::lookup("qwen3-embedding-0.6b");
+        assert!(spec.is_some(), "qwen3-embedding-0.6b should be in registry");
         let spec = spec.unwrap();
-        assert_eq!(spec.name, "nomic-embed-text-v1.5");
-        assert_eq!(spec.hf_repo, "nomic-ai/nomic-embed-text-v1.5");
-        assert_eq!(spec.weights_path, "model.safetensors");
-        assert_eq!(spec.tokenizer_path, "tokenizer.json");
-        assert_eq!(spec.max_length, 512);
-        assert_eq!(spec.embedding_dim, 768);
+        assert_eq!(spec.name, "qwen3-embedding-0.6b");
+        assert_eq!(spec.hf_repo, "Qwen/Qwen3-Embedding-0.6B");
+        assert_eq!(spec.max_length, 1024);
+        assert_eq!(spec.embedding_dim, 1024);
+    }
+
+    #[test]
+    fn explicit_cache_env_is_set_requires_non_empty_value() {
+        use std::ffi::OsStr;
+        assert!(explicit_cache_env_is_set(Some(OsStr::new("/homes")), None));
+        assert!(explicit_cache_env_is_set(None, Some(OsStr::new("/cache"))));
+        assert!(!explicit_cache_env_is_set(None, None));
+        assert!(!explicit_cache_env_is_set(Some(OsStr::new("")), None));
+        assert!(!explicit_cache_env_is_set(
+            Some(OsStr::new("")),
+            Some(OsStr::new(""))
+        ));
+        assert!(explicit_cache_env_is_set(
+            Some(OsStr::new("")),
+            Some(OsStr::new("/cache"))
+        ));
     }
 
     #[test]
     fn model_registry_lookup_unknown() {
         assert!(ModelRegistry::lookup("not-a-model").is_none());
+        assert!(ModelRegistry::lookup("retired-model-v1").is_none());
+        // The pre-refactor default, stored in existing user configs:
+        // must fail lookup loudly rather than silently reuse a Qwen3 index.
+        assert!(ModelRegistry::lookup("nomic-embed-text-v1.5").is_none());
     }
 
-    #[tokio::test]
-    #[ignore]
-    async fn embed_batch_returns_normalized_vectors() {
-        let cache_dir = dirs::data_dir()
-            .expect("no data dir")
-            .join("debrief")
-            .join("models");
-
-        let embedder = Embedder::load(ModelRegistry::DEFAULT_MODEL, &cache_dir)
-            .await
-            .expect("failed to load embedder");
-
-        let texts = [
-            "fn main() { println!(\"hello\"); }",
-            "struct Foo { x: i32 }",
-        ];
-        let embeddings = embedder.embed_batch(&texts).expect("embed failed");
-
-        assert_eq!(embeddings.len(), 2);
-        for emb in &embeddings {
-            assert_eq!(emb.len(), 768, "embedding dim should be 768");
-            let norm: f32 = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
-            assert!(
-                (norm - 1.0).abs() < 1e-5,
-                "vector should be L2-normalized, got norm={norm}"
-            );
-        }
+    #[test]
+    fn validate_embeddings_accepts_unit_norm_vectors() {
+        let embeddings = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+        assert!(validate_embeddings(&embeddings, 2, 2).is_ok());
     }
 
-    #[tokio::test]
-    #[ignore]
-    async fn embed_batch_truncates_long_input() {
-        let cache_dir = dirs::data_dir()
-            .expect("no data dir")
-            .join("debrief")
-            .join("models");
-
-        let embedder = Embedder::load(ModelRegistry::DEFAULT_MODEL, &cache_dir)
-            .await
-            .expect("failed to load embedder");
-
-        // 600 tokens worth of text (beyond max_length=512), should not panic
-        let long_text = "token ".repeat(600);
-        let result = embedder.embed(&long_text);
-        assert!(result.is_ok(), "long input should not panic: {:?}", result);
+    #[test]
+    fn validate_embeddings_rejects_wrong_count() {
+        let embeddings = vec![vec![1.0, 0.0]];
+        assert!(validate_embeddings(&embeddings, 2, 2).is_err());
     }
+
+    #[test]
+    fn validate_embeddings_rejects_wrong_dim() {
+        let embeddings = vec![vec![1.0, 0.0, 0.0]];
+        assert!(validate_embeddings(&embeddings, 1, 2).is_err());
+    }
+
+    #[test]
+    fn validate_embeddings_rejects_non_finite_value() {
+        let embeddings = vec![vec![f32::NAN, 0.0]];
+        assert!(validate_embeddings(&embeddings, 1, 2).is_err());
+    }
+
+    #[test]
+    fn validate_embeddings_rejects_non_unit_norm() {
+        let embeddings = vec![vec![2.0, 0.0]];
+        assert!(validate_embeddings(&embeddings, 1, 2).is_err());
+    }
+
+    // Model-dependent tests (normalization, truncation) live in
+    // tests/integration_network.rs as #[ignore]d tests, run with
+    // `cargo test -- --ignored`.
 }

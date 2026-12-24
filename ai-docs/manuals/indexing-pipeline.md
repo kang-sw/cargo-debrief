@@ -8,8 +8,9 @@ summary: Prescriptive contracts for chunkers, index serialization, embedder cons
 
 `Chunk`, `ChunkMetadata`, and `IndexData` are the shared serialization contract between the writer and every reader of the on-disk index (bincode).
 
-- Any schema change to these types requires bumping `store::INDEX_VERSION` (currently `8`).
+- Any schema change to these types requires bumping `store::INDEX_VERSION` (currently `9`).
 - `version` must remain the first serialized bincode field of `IndexData` so readers can reject stale indexes before decoding the rest.
+- `store::current_backend()` returns `BackendTag::FastEmbedQwen3` unconditionally; a stored index with any other backend tag is treated as stale and re-indexed. The legacy `Wgpu`/`OrtCpu` variants are retained only for that mismatch detection.
 
 ## Chunker Invariants
 
@@ -31,8 +32,10 @@ Adding a new Rust AST item kind:
 ## Embedder Contract
 
 - `service::build_embedder` is the sole embedder construction point. Never construct an embedder inline elsewhere.
-- Model cache path convention: `dirs::data_dir()/debrief/models/<model>/<backend>/`, where `<backend>` is `burn/` or `ort/`.
-- Adding a model architecture requires matching pooling and L2-normalization parity with the reference implementation, and verifying that `embed_batch` returns L2-normalized vectors.
+- Single backend, no cargo feature flags: fastembed 8.0.0 `Qwen3TextEmbedding` for `Qwen/Qwen3-Embedding-0.6B` (candle F32, `max_length` 1024, dim 1024), Metal preferred with CPU fallback. `Embedder::load` takes only the model name; fastembed owns download and inference.
+- Cache resolution (in `Embedder::load` via `configure_cache_dir`): an explicit `HF_HOME` or `FASTEMBED_CACHE_DIR` is respected as-is; otherwise `FASTEMBED_CACHE_DIR` defaults to `~/.cache/huggingface/hub`. Do not reintroduce a `cache_dir` argument or a per-backend cache layout.
+- `embed_batch` returns `Ok(vec![])` for empty input and validates every vector (count, dim, finiteness, unit norm) before it reaches the index. Callers must not re-normalize.
+- Adding a model requires a `KNOWN_MODELS` entry in `src/embedder.rs` and verification that its dim matches the stored index, since `hnsw_rs` `DistCosine` panics on dimension mismatch.
 
 ## Search Scoring Contract
 

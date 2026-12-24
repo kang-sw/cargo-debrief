@@ -1,22 +1,21 @@
 ---
-summary: Build profiles (wgpu/ort-cpu), offline vs network test commands, and manual smoke-test protocol.
+summary: Single fastembed build, offline vs network test commands, and manual smoke-test protocol.
 ---
 
 # Testing
 
-## Build Profiles
+## Build
 
-Exactly one embedding backend must be enabled at compile time; the two features are mutually exclusive:
+Single build profile, no cargo feature flags:
 
-- `wgpu` (default): `cargo build` — `burn` with the GPU (`wgpu`) backend.
-- `ort-cpu`: `cargo build --no-default-features --features ort-cpu` — `ort` (ONNX Runtime) CPU-only build.
+- `cargo build` — fastembed `Qwen/Qwen3-Embedding-0.6B` via candle, Metal preferred with CPU fallback.
 
-Do not enable both features or neither; the build requires exactly one.
+The former `wgpu` (burn) and `ort-cpu` (ONNX Runtime) profiles were removed by `261220-refactor-fastembed-qwen3-embedder`.
 
 ## Test Commands
 
-- Default offline suite: `CARGO_DEBRIEF_SKIP_NETWORK=1 cargo test` — skips the network integration tests and needs no model download.
-- Full suite: `cargo test` — additionally runs the network integration tests, which download the embedding model (~130MB) on first use and cache it under the platform data dir (see `ai-docs/manuals/testing.local.md` on machines that have one; the cache path convention is `dirs::data_dir()/debrief/models/<model>/<backend>/`).
+- Default offline suite: `cargo test` — the network integration tests are `#[ignore]`d and report as `ignored`, and need no model download.
+- Full suite: `cargo test -- --ignored` — additionally runs the `#[ignore]`d network integration tests, which download the embedding model (~0.6B, `Qwen/Qwen3-Embedding-0.6B`) on first use and cache it in the HuggingFace cache (`HF_HOME`, else `FASTEMBED_CACHE_DIR`, else `~/.cache/huggingface/hub`).
 
 ## Test Layers
 
@@ -24,7 +23,7 @@ Do not enable both features or neither; the build requires exactly one.
 |---|---|
 | Unit | `src/*.rs` (`#[cfg(test)]` modules in each source file) |
 | Offline integration | `tests/integration.rs`, `tests/integration_multi_language_sources.rs` |
-| Network integration | `tests/integration_network.rs` (requires model download; skipped when `CARGO_DEBRIEF_SKIP_NETWORK=1`) |
+| Network integration | `tests/integration_network.rs` (requires model download; `#[ignore]`d, run with `cargo test -- --ignored`) |
 
 Run the offline suite by default. Run the network suite explicitly when a change touches embedding, model loading, or search quality.
 

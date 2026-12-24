@@ -32,7 +32,7 @@ A worker reads the manual of every row whose `paths` match a file the change tou
 
 | paths | manual |
 |---|---|
-| `src/chunk.rs, src/chunker/**, src/store.rs, src/embedder.rs, src/nomic_bert_burn.rs, src/search.rs` | `ai-docs/manuals/indexing-pipeline.md` |
+| `src/chunk.rs, src/chunker/**, src/store.rs, src/embedder.rs, src/search.rs` | `ai-docs/manuals/indexing-pipeline.md` |
 | `src/service.rs, src/config.rs, src/daemon.rs, src/ipc/**, src/main.rs, src/lib.rs` | `ai-docs/manuals/service-and-daemon.md` |
 | `src/**, tests/**` | `ai-docs/manuals/testing.md` |
 
@@ -98,14 +98,14 @@ Auto-create one commit per logical unit. Include `## AI Context` explaining why 
 1. **Single binary.** The tool ships as one binary with no external database or sidecar processes, serializing its vector index to disk.
 2. **CLI-first.** The primary interface is the CLI, with a per-workspace background daemon lazy-spawned on first use and auto-expired on idle.
 3. **Git-aware indexing.** Incremental re-indexing tracks per-git-root commits and dirty file hashes so unchanged files are never re-indexed.
-4. **Mutually exclusive embedding backends.** Exactly one embedding backend feature (`wgpu` default or `--no-default-features --features ort-cpu`) must be enabled at compile time.
+4. **Single embedding backend.** `Embedder` uses fastembed `Qwen3TextEmbedding` (`Qwen/Qwen3-Embedding-0.6B`, dim 1024, max_length 1024) with no cargo feature flags, Metal preferred and CPU fallback.
 5. **Library integration boundary.** Declare all domain modules in `src/lib.rs` rather than `src/main.rs` so offline and network integration tests share the public crate surface.
 
 ## Project Orientation
 
-- **Repo identity.** Rust (2024 edition) CLI tool providing AST-aware RAG over codebases via tree-sitter chunking, local neural embeddings (`burn`+`wgpu` GPU default or `ort` ONNX Runtime CPU-only build via `--no-default-features --features ort-cpu`), and `hnsw_rs` cosine vector search with symbol-name metadata boosting.
-- **Project map / topology.** `src/main.rs` (CLI entry point), `src/lib.rs` (crate root), `src/chunk.rs`, `src/chunker/mod.rs`, `src/chunker/rust.rs`, `src/chunker/cpp.rs`, `src/config.rs`, `src/git.rs`, `src/store.rs`, `src/embedder.rs`, `src/nomic_bert_burn.rs`, `src/search.rs`, `src/service.rs`, `src/daemon.rs`, `src/ipc/mod.rs`, `src/ipc/protocol.rs`, `src/ipc/unix.rs`, `src/ipc/windows.rs`; `tests/integration.rs`, `tests/integration_multi_language_sources.rs`, `tests/integration_network.rs`; `ai-docs/manuals/`, `ai-docs/ws-notes/`, `ai-docs/tickets/`, `ai-docs/ref/`, `ai-docs/.plans/`, `ai-docs/.old/`, `ai-docs/WORKFLOW.md`, `ai-docs/smoke-test.md`.
-- **Canonical flows.** Build profiles: `cargo build` (default `wgpu` GPU) and `cargo build --no-default-features --features ort-cpu` (CPU-only `ort`); offline test suite `CARGO_DEBRIEF_SKIP_NETWORK=1 cargo test` (see `ai-docs/manuals/testing.md`); CLI flows `add`/`sources`/`remove`, `search`/`overview` (auto-refresh via per-git-root incremental diffing), `rebuild-index [--source <path>]`, `set-embedding-model`, and `daemon status|stop`.
+- **Repo identity.** Rust (2024 edition) CLI tool providing AST-aware RAG over codebases via tree-sitter chunking, local neural embeddings (fastembed `Qwen/Qwen3-Embedding-0.6B`, candle/Metal with CPU fallback), and `hnsw_rs` cosine vector search with symbol-name metadata boosting.
+- **Project map / topology.** `src/main.rs` (CLI entry point), `src/lib.rs` (crate root), `src/chunk.rs`, `src/chunker/mod.rs`, `src/chunker/rust.rs`, `src/chunker/cpp.rs`, `src/config.rs`, `src/git.rs`, `src/store.rs`, `src/embedder.rs`, `src/search.rs`, `src/service.rs`, `src/daemon.rs`, `src/ipc/mod.rs`, `src/ipc/protocol.rs`, `src/ipc/unix.rs`, `src/ipc/windows.rs`; `tests/integration.rs`, `tests/integration_multi_language_sources.rs`, `tests/integration_network.rs`; `ai-docs/manuals/`, `ai-docs/ws-notes/`, `ai-docs/tickets/`, `ai-docs/ref/`, `ai-docs/.plans/`, `ai-docs/.old/`, `ai-docs/WORKFLOW.md`, `ai-docs/smoke-test.md`.
+- **Canonical flows.** Single build profile: `cargo build` (fastembed, Metal with CPU fallback, no feature flags); offline test suite `cargo test` (network tests are `#[ignore]`d; see `ai-docs/manuals/testing.md`); CLI flows `add`/`sources`/`remove`, `search`/`overview` (auto-refresh via per-git-root incremental diffing), `rebuild-index [--source <path>]`, `set-embedding-model`, and `daemon status|stop`.
 
 ## Project Knowledge
 

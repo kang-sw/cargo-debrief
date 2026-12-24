@@ -1,8 +1,21 @@
 ---
 title: "Investigate search score saturation — all results return score 1.0"
+completed: 2026-12-20
+related:
+  261220-refactor-fastembed-qwen3-embedder: superseding fix — root cause resolved via backend replacement (fastembed Qwen3), not Options A–D
 ---
 
 # Investigate search score saturation — all results return score 1.0
+
+**Resolved (2026-12-20):** the fix landed as a backend replacement in
+`261220-refactor-fastembed-qwen3-embedder` (Phases 1–3): the burn
+Wgpu backend that produced NaN embeddings at ≥512 tokens is deleted,
+replaced by fastembed `Qwen/Qwen3-Embedding-0.6B` with an `embed_batch`
+NaN guard. Verification: rebuilt index scanned clean (329/329 finite,
+unit-norm) and search scores are varied (top hit 0.9812, not 1.0000).
+Options A–D were not pursued — the root cause was the backend, not
+normalization or chunking. The Investigation section below remains
+the evidence record.
 
 ## Background
 

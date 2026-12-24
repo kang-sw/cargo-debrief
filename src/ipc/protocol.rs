@@ -204,13 +204,13 @@ mod tests {
     #[test]
     fn roundtrip_set_embedding_model_request() {
         let req = DaemonRequest::SetEmbeddingModel {
-            model: "nomic-embed-text-v1.5".to_string(),
+            model: "qwen3-embedding-0.6b".to_string(),
             global: true,
         };
         let got: DaemonRequest = roundtrip(&req);
         match got {
             DaemonRequest::SetEmbeddingModel { model, global } => {
-                assert_eq!(model, "nomic-embed-text-v1.5");
+                assert_eq!(model, "qwen3-embedding-0.6b");
                 assert!(global);
             }
             _ => panic!("unexpected variant"),

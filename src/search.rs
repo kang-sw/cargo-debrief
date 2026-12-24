@@ -7,6 +7,12 @@ use crate::chunk::{Chunk, ChunkOrigin};
 use crate::embedder::Embedder;
 use crate::service::SearchResult;
 
+/// Instruction prepended to search queries only (documents stay bare).
+/// Spike-verified string for Qwen3-Embedding-0.6B; see ticket
+/// `261220-refactor-fastembed-qwen3-embedder`, Resolved Questions §2.
+const QUERY_INSTRUCTION: &str =
+    "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ";
+
 /// Score boost applied when query text exactly matches a chunk's symbol name (case-insensitive).
 const EXACT_SYMBOL_MATCH_BOOST: f64 = 0.3;
 /// Score boost applied when query text partially matches a chunk's symbol name (substring, case-insensitive).
@@ -128,7 +134,8 @@ impl SearchIndex {
         embedder: &Embedder,
         top_k: usize,
     ) -> Result<Vec<SearchResult>> {
-        let query_vec = embedder.embed(query)?;
+        let instructed_query = format!("{QUERY_INSTRUCTION}{query}");
+        let query_vec = embedder.embed(&instructed_query)?;
         self.search_by_vector(&query_vec, Some(query), top_k)
     }
 }
@@ -208,6 +215,17 @@ mod tests {
     fn unit_vec(x: f32, y: f32, z: f32) -> Vec<f32> {
         let norm = (x * x + y * y + z * z).sqrt();
         vec![x / norm, y / norm, z / norm]
+    }
+
+    #[test]
+    fn query_instruction_matches_spike_verified_string() {
+        // Spike-verified prompt (ticket 261220, Resolved Questions §2),
+        // including the space after `Query:` — the model-card template
+        // drops it and was deliberately rejected.
+        assert_eq!(
+            QUERY_INSTRUCTION,
+            "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
+        );
     }
 
     #[test]
